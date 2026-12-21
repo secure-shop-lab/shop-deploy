@@ -5,7 +5,8 @@
 # Layout mirrors the cluster design:
 #   gateway  -> stands in for the Ingress: / to web, /api/ to api
 #   frontend -> network for gateway, web, api
-#   backend  -> internal network (no internet) for api, databases, Redis
+#   backend  -> internal network (no internet) for api, databases, Redis, Mailpit SMTP
+#   mail-ui  -> only for publishing Mailpit's web UI on 127.0.0.1:8025
 
 name: shop
 
@@ -54,6 +55,29 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Catches every email the shop sends; nothing leaves this machine.
+  # Read them at http://localhost:8025. Stands in for a real mail provider.
+  mailpit:
+    <<: *hardened
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    # The image runs as root by default; it needs no privileges.
+    user: "65534:65534"
+    environment:
+      MP_MAX_MESSAGES: "500"
+      MP_SMTP_DISABLE_RDNS: "true"
+      MP_DISABLE_VERSION_CHECK: "true"
+    tmpfs: [/tmp]
+    # SMTP on the internal backend network only. The web UI needs a published
+    # port, which Docker cannot give a container on an internal network alone,
+    # so Mailpit also joins `mail-ui`, which nothing else uses.
+    networks: [backend, mail-ui]
+    ports: ["127.0.0.1:8025:8025"]
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
   api-migrate:
     build:
       context: ../shop-api
@@ -94,10 +118,19 @@ services:
       PORT: "3000"
       DATABASE_URL: postgresql://shop_api:${SHOP_API_DB_PASSWORD}@postgres:5432/shop
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      # The browser's origin: CSRF checks compare Origin to it exactly, and
+      # emailed links point at it. Browsers allow __Host- (Secure) cookies on
+      # http://localhost only; any other host needs HTTPS (phase 7).
+      APP_ORIGIN: http://localhost:8080
+      PASSWORD_PEPPER: ${PASSWORD_PEPPER:?run make env}
+      TOTP_ENC_KEY: ${TOTP_ENC_KEY:?run make env}
+      SMTP_URL: smtp://mailpit:1025
+      MAIL_FROM: Shop <no-reply@shop.localtest.me>
     networks: [frontend, backend]
     depends_on:
       api-migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
+      mailpit: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3000/api/health/ready').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
       interval: 10s
@@ -140,6 +173,7 @@ networks:
   frontend: {}
   backend:
     internal: true
+  mail-ui: {}
 
 volumes:
   postgres-data: {}
